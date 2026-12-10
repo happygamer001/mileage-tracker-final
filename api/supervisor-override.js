@@ -1,9 +1,9 @@
+// NEW (Dec 2026): shared helpers incl. the supervisor PIN check.
+const { notion, setCors, supervisorAuthorized, rejectUnauthorized } = require('../lib/notion-helpers');
+
 module.exports = async (req, res) => {
-  // CORS headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'POST,OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', '*');
+  // OLD: CORS set inline with Allow-Headers '*'. NEW: shared setCors (allows x-supervisor-pin).
+  setCors(res, 'POST,OPTIONS');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -11,6 +11,12 @@ module.exports = async (req, res) => {
 
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // NEW: Only supervisors with the PIN can edit entries.
+  // OLD: No check — anyone with the app link could change any entry.
+  if (!supervisorAuthorized(req)) {
+    return rejectUnauthorized(res);
   }
 
   try {
@@ -49,6 +55,8 @@ module.exports = async (req, res) => {
 
     // Build update payload based on changes
     for (const [field, values] of Object.entries(changes)) {
+      // NEW: Skip blank values so clearing a box can't write NaN / empty into Notion.
+      if (values.newValue === '' || values.newValue === null || values.newValue === undefined) continue;
       const { newValue, propertyType } = values;
       
       if (propertyType === 'number') {
@@ -62,6 +70,23 @@ module.exports = async (req, res) => {
           rich_text: [{ text: { content: newValue } }] 
         };
       }
+    }
+
+    // OLD: Adding an ending mileage in Edit Entries left the shift "In progress",
+    //      so it stayed open forever and kept blocking the driver.
+    // NEW: When a supervisor sets Mileage End on a mileage entry, also mark it Done
+    //      and log that status change too.
+    if (entryType === 'mileage' && updatePayload.properties['Mileage End']) {
+      const current = await notion(`pages/${entryId}`, 'GET', notionApiKey);
+      const currentStatus = current.ok ? current.data.properties['Status']?.status?.name : null;
+      if (currentStatus && currentStatus !== 'Done') {
+        updatePayload.properties['Status'] = { status: { name: 'Done' } };
+        changes['Status'] = { oldValue: currentStatus, newValue: 'Done', propertyType: 'status' };
+      }
+    }
+
+    if (Object.keys(updatePayload.properties).length === 0) {
+      return res.status(400).json({ success: false, error: 'No valid changes to save' });
     }
 
     // Update the original entry
@@ -108,7 +133,10 @@ module.exports = async (req, res) => {
           'Date': {
             date: { start: originalDate || new Date().toISOString().split('T')[0] }
           },
-          'Field Changed': {
+          // OLD: 'Field Changed' — Notion's column is actually named 'Field Change',
+          //      so every log write failed and no edit was ever recorded.
+          // NEW: 'Field Change' (matches Notion exactly).
+          'Field Change': {
             select: { name: field }
           },
           'Old Value': {
@@ -140,21 +168,31 @@ module.exports = async (req, res) => {
       changeLogPromises.push(logPromise);
     }
 
-    // Wait for all change log entries to be created
-    await Promise.all(changeLogPromises);
+    // OLD: await Promise.all(changeLogPromises) — fetch() doesn't throw on a Notion
+    //      error, so failed log writes were silently ignored and the app said "logged".
+    // NEW: Checks each response and reports how many log rows actually saved.
+    const logResponses = await Promise.all(changeLogPromises);
+    let logFailures = 0;
+    for (const r of logResponses) {
+      if (!r.ok) {
+        logFailures += 1;
+        console.error('Change log write failed:', JSON.stringify(await r.json().catch(() => ({}))));
+      }
+    }
 
     return res.status(200).json({
       success: true,
-      message: 'Entry updated and change log created',
-      changesCount: Object.keys(changes).length
+      message: logFailures === 0 ? 'Entry updated and change log created' : 'Entry updated, but the change log could not be saved',
+      changesCount: Object.keys(changes).length,
+      logFailures
     });
 
   } catch (error) {
     console.error('Server error:', error);
     return res.status(500).json({ 
       success: false, 
-      error: error.message,
-      stack: error.stack
+      // OLD: also returned error.stack. NEW: removed — it exposed server internals to anyone.
+      error: error.message
     });
   }
 };

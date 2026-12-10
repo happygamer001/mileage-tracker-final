@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useCallback } from 'react';
+// OLD: import React, { useState, useEffect, useCallback } from 'react';
+// NEW: also imports useRef (used to block double-submits).
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 
 // Truck and Driver data
@@ -32,6 +34,58 @@ const BATCH_MANAGERS = [
 ];
 
 const STATES = ['Nebraska', 'Kansas'];
+
+// -------------------------------------------------------
+// NEW (Dec 2026): Supervisor PIN.
+// OLD: No password — anyone with the link could pick "Batch Manager" and edit entries.
+// NEW: Batch managers enter a PIN at login. It is kept for this browser tab only
+//      (sessionStorage) and sent with every supervisor request in the
+//      `x-supervisor-pin` header; the server checks it against SUPERVISOR_PIN in Vercel.
+// APP STORE NOTE: The native app should swap this for real per-person logins.
+// -------------------------------------------------------
+const PIN_STORAGE_KEY = 'mci_supervisor_pin';
+const readSupervisorPin = () => {
+  try { return sessionStorage.getItem(PIN_STORAGE_KEY) || ''; } catch (e) { return ''; }
+};
+const saveSupervisorPin = (pin) => {
+  try {
+    if (pin) sessionStorage.setItem(PIN_STORAGE_KEY, pin);
+    else sessionStorage.removeItem(PIN_STORAGE_KEY);
+  } catch (e) { /* private mode — PIN just won't persist across reloads */ }
+};
+// fetch() for supervisor-only endpoints: adds the PIN header.
+const supFetch = (url, options = {}) => fetch(url, {
+  ...options,
+  headers: { ...(options.headers || {}), 'x-supervisor-pin': readSupervisorPin() }
+});
+
+// NEW (Dec 2026): Shrinks a receipt photo before upload.
+// OLD: The full-size photo (often 3-5 MB) was read into memory and never sent.
+// NEW: Resized to at most 1600 px and saved as JPEG (~200-400 KB) so it fits
+//      within Vercel's request size limit and uploads quickly on a phone signal.
+const compressImage = (file, maxSize = 1600, quality = 0.7) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error('Could not read photo'));
+  reader.onload = () => {
+    const img = new Image();
+    img.onerror = () => reject(new Error('Could not open photo'));
+    img.onload = () => {
+      const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      resolve(canvas.toDataURL('image/jpeg', quality));
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+});
+
+// NEW (Dec 2026): Shown when a submit is attempted with no signal.
+// OLD: The banner said "Changes will sync when back online", but nothing ever synced,
+//      so entries made offline were lost while drivers thought they were saved.
+const OFFLINE_MESSAGE = '📵 No signal — nothing was saved. Try again when you have service.';
 
 function App() {
   // Helper functions for Central Time (America/Chicago)
@@ -68,6 +122,9 @@ function App() {
   // Authentication state
   const [currentDriver, setCurrentDriver] = useState('');
   const [customDriverName, setCustomDriverName] = useState('');
+  // NEW (Dec 2026): supervisor PIN typed on the login screen, and any login error.
+  const [pinInput, setPinInput] = useState('');
+  const [loginError, setLoginError] = useState('');
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const [isBatchManager, setIsBatchManager] = useState(false);
   
@@ -293,13 +350,69 @@ function App() {
   // Job site timing state
   const [jobSiteArrivalTime, setJobSiteArrivalTime] = useState(null);
   const [jobSiteDepartureTime, setJobSiteDepartureTime] = useState(null);
-  const [showJobSiteButtons, setShowJobSiteButtons] = useState(false);
+  // OLD: const [showJobSiteButtons, setShowJobSiteButtons] = useState(false);
+  // NEW: the value is no longer read (job-site buttons show whenever a shift is open);
+  //      the setter is kept so existing calls stay harmless.
+  const [, setShowJobSiteButtons] = useState(false);
 
   // NEW: Stores the last ending mileage for the selected truck.
   // OLD: Did not exist — mileageStart was always blank when starting a new shift.
   // NEW: Pre-populated from the truck's most recent completed entry so drivers
   //      don't have to manually read and re-enter the odometer each time.
   const [lastTruckMileage, setLastTruckMileage] = useState(null);
+
+  // NEW (Dec 2026): refs that block a second submit while the first is still sending.
+  // OLD: Nothing stopped a quick double tap — Matt has two shifts started within one
+  //      second on 10/22. NEW: each submit function returns early if its ref is set.
+  const mileageSubmitLock = useRef(false);
+  const fuelSubmitLock = useRef(false);
+  const reportSubmitLock = useRef(false);
+
+  // NEW: Ending mileage carried over from the end-of-day fuel screen.
+  // OLD: The fuel screen put the odometer into the ending-mileage box, but the open-shift
+  //      lookup that runs when the mileage screen opens immediately reset it to blank.
+  const pendingEndMileageRef = useRef('');
+
+  // NEW (Dec 2026): One place that turns the server's open-shift answer into app state.
+  // OLD: The same code was copied three times and dropped the shift's start time
+  //      (so delivery time was never calculated), created time (the "Started:" line
+  //      showed "Invalid Date"), and which truck the shift was on.
+  const applyOpenShift = useCallback((data) => {
+    const pending = pendingEndMileageRef.current;
+    pendingEndMileageRef.current = '';
+    setIncompleteEntry({
+      id: data.pageId,
+      date: data.date,
+      state: data.currentState,
+      mileageStart: data.startMileage,
+      truck: data.truck,
+      // Start Time is saved in the app's Central-as-UTC format (see getCentralISOString).
+      startTime: data.startTime || '',
+      // created_time is Notion's real UTC time — used only if Start Time is missing.
+      createdTime: data.createdTime || ''
+    });
+    setMileageData({
+      date: data.date,
+      state: data.currentState,
+      mileageStart: String(data.startMileage),
+      mileageEnd: pending || ''
+    });
+    // NEW: Restore job-site times already saved for this shift (survive a reload).
+    setJobSiteArrivalTime(data.jobSiteArrival || null);
+    setJobSiteDepartureTime(data.jobSiteDeparture || null);
+
+    // OLD: If the driver's open shift was on a DIFFERENT truck, the app silently loaded
+    //      it under the truck they had just picked, and they closed it with the wrong
+    //      truck's odometer.
+    // NEW: Switch to the shift's real truck and tell the driver why.
+    if (data.differentTruck && data.truck) {
+      setSelectedTruck(data.truck);
+      setSubmitStatus({
+        type: 'error',
+        message: `⚠️ You still have an open shift on ${data.truck} from ${data.date}. Close that one first — enter ${data.truck}'s odometer reading.`
+      });
+    }
+  }, []);
 
   // Check for incomplete mileage entry - wrapped in useCallback
   const checkForIncompleteEntry = useCallback(async () => {
@@ -312,22 +425,9 @@ function App() {
       );
       
       const data = await response.json();
-      console.log('Check incomplete response:', data); // Debug log
       
       if (data.hasIncomplete) {
-        setIncompleteEntry({
-          id: data.pageId,
-          date: data.date,
-          state: data.currentState,
-          mileageStart: data.startMileage
-        });
-        // Pre-fill the form with the incomplete entry data
-        setMileageData({
-          date: data.date,
-          state: data.currentState,
-          mileageStart: data.startMileage.toString(),
-          mileageEnd: ''
-        });
+        applyOpenShift(data);
       } else {
         setIncompleteEntry(null);
       }
@@ -336,7 +436,7 @@ function App() {
     } finally {
       setCheckingIncomplete(false);
     }
-  }, [currentDriver, customDriverName, selectedTruck]);
+  }, [currentDriver, customDriverName, selectedTruck, applyOpenShift]);
 
   // Smart mileage validation
   const validateMileage = (start, end, type = 'trip') => {
@@ -354,19 +454,23 @@ function App() {
       };
     }
     
+    // OLD: The 300-mile warning was checked first, and the >1000-mile check after it
+    //      was also only a dismissible warning — so it could never block anything,
+    //      and a 460,113-mile shift went through.
+    // NEW: Over 1000 miles is an ERROR that blocks submit (the server enforces it too).
+    if (diff > 1000) {
+      return {
+        type: 'error',
+        message: `⛔ That's ${diff.toFixed(1)} miles for one shift. Check the odometer — if the starting mileage is wrong, ask a supervisor to fix it in Edit Entries.`
+      };
+    }
+
     // Single trip > 300 miles (unusual for local concrete delivery)
+    // Still a warning: the driver must tap "Numbers are Correct" before submitting.
     if (type === 'trip' && diff > 300) {
       return {
         type: 'warning',
         message: `⚠️ This trip shows ${diff.toFixed(1)} miles. That's unusually high for a single shift. Double-check your numbers?`
-      };
-    }
-    
-    // Mileage jump > 1000 (possible truck swap or typo)
-    if (diff > 1000) {
-      return {
-        type: 'warning',
-        message: `⚠️ Odometer jumped ${diff.toFixed(1)} miles. Did you switch trucks or is this a typo?`
       };
     }
     
@@ -445,9 +549,14 @@ function App() {
     );
   }, [incompleteEntry, showCrossStateModal]);
 
-  // Check for incomplete entries when entering mileage mode
+  // Check for incomplete entries when entering mileage OR fuel mode
+  // OLD: Only ran for 'mileage'. Going Back to the menu clears the open shift, so on the
+  //      fuel screen the app never knew a shift was open: the "Last fuel stop of the day?"
+  //      question never appeared, fueling never led into closing the shift, and the
+  //      odometer was never saved (blank on all 56 fill-ups).
+  // NEW: Also runs for 'fuel'.
   useEffect(() => {
-    if (trackingMode === 'mileage' && selectedTruck) {
+    if ((trackingMode === 'mileage' || trackingMode === 'fuel') && selectedTruck) {
       checkForIncompleteEntry();
     }
   }, [trackingMode, selectedTruck, checkForIncompleteEntry]);
@@ -517,13 +626,17 @@ function App() {
     if (trackingMode === 'fuel') {
       // Reset end-of-day question on each entry to fuel mode
       setFuelEndOfDay(null);
-      const odometerValue = incompleteEntry?.mileageStart || lastTruckMileage || '';
-      if (odometerValue) {
-        setFuelData(prev => ({
-          ...prev,
-          odometer: odometerValue.toString()
-        }));
-      }
+      // OLD: Pre-filled the odometer with the shift's STARTING mileage. On the end-of-day
+      //      screen that number was then carried into "Ending Mileage", so a driver who
+      //      just tapped through closed the shift at 0 miles.
+      // NEW: Only pre-fill when there's NO open shift (truck hasn't moved since its last
+      //      shift ended). With an open shift the box starts empty and shows the start
+      //      mileage as a hint instead.
+      const odometerValue = !incompleteEntry && lastTruckMileage ? lastTruckMileage : '';
+      setFuelData(prev => ({
+        ...prev,
+        odometer: odometerValue ? odometerValue.toString() : ''
+      }));
       // OLD: Fuel State always defaulted to 'Nebraska'.
       // NEW: Defaults to the state of the driver's active shift when one exists.
       // WHY: Drivers fueling in Kansas mid-shift would otherwise submit 'Nebraska'
@@ -543,7 +656,7 @@ function App() {
       const fetchWeekData = async () => {
         setLoadingWeekData(true);
         try {
-          const response = await fetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=week-at-a-glance');
+          const response = await supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=week-at-a-glance');
           const data = await response.json();
           if (data.success) {
             setWeekData(data);
@@ -564,7 +677,7 @@ function App() {
       const fetchFleetStatus = async () => {
         setLoadingFleetStatus(true);
         try {
-          const response = await fetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=fleet-status');
+          const response = await supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=fleet-status');
           const data = await response.json();
           if (data.success) {
             setFleetStatus(data);
@@ -590,8 +703,8 @@ function App() {
           // OLD: if (mileageData.success && fuelData.success) — nothing shown if either fails
           // NEW: Each fetch is handled independently so a fuel DB error doesn't hide mileage entries
           const [mileageRes, fuelRes] = await Promise.all([
-            fetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=recent-entries&type=mileage&days=9999'),
-            fetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=recent-entries&type=fuel&days=9999')
+            supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=recent-entries&type=mileage&days=9999'),
+            supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=recent-entries&type=fuel&days=9999')
           ]);
 
           const mileageData = await mileageRes.json();
@@ -907,7 +1020,8 @@ function App() {
       
       const dateRange = quarters[quarter];
       
-      const response = await fetch(
+      // OLD: fetch(...). NEW: supFetch — sends the supervisor PIN.
+      const response = await supFetch(
         `https://mileage-tracker-final.vercel.app/api/supervisor-data?view=capacity&startDate=${dateRange.start}&endDate=${dateRange.end}`
       );
       
@@ -943,18 +1057,8 @@ function App() {
 
       if (data.hasIncomplete) {
         // Active shift found — go straight to "Complete Shift" screen, skip mode selection
-        setIncompleteEntry({
-          id: data.pageId,
-          date: data.date,
-          state: data.currentState,
-          mileageStart: data.startMileage
-        });
-        setMileageData({
-          date: data.date,
-          state: data.currentState,
-          mileageStart: data.startMileage.toString(),
-          mileageEnd: ''
-        });
+        // OLD: copied fields by hand (lost start time and truck). NEW: applyOpenShift.
+        applyOpenShift(data);
         setTrackingMode('mileage');
       } else {
         // No active shift — pre-populate start mileage for new shift, show mode selection
@@ -990,10 +1094,32 @@ function App() {
   };
 
   // Handle login
-  const handleLogin = () => {
+  // OLD: Anyone choosing "Batch Manager" went straight into the supervisor menu.
+  // NEW: Batch managers must enter the supervisor PIN, checked by the server.
+  const handleLogin = async () => {
     const isBatchMgr = BATCH_MANAGERS.includes(currentDriver);
     
     if (currentDriver && (currentDriver !== 'Other' || customDriverName.trim())) {
+      if (isBatchMgr) {
+        saveSupervisorPin(pinInput.trim());
+        setIsLoading(true);
+        try {
+          const check = await supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=verify-pin');
+          if (check.status === 401) {
+            saveSupervisorPin('');
+            setLoginError('Wrong PIN. Please try again.');
+            return;
+          }
+        } catch (err) {
+          setLoginError('Could not reach the server to check the PIN. Check your signal.');
+          saveSupervisorPin('');
+          return;
+        } finally {
+          setIsLoading(false);
+        }
+      }
+      setLoginError('');
+      setPinInput('');
       setIsLoggedIn(true);
       setIsBatchManager(isBatchMgr);
       
@@ -1008,6 +1134,7 @@ function App() {
 
   // Handle logout
   const handleLogout = () => {
+    saveSupervisorPin(''); // NEW: forget the supervisor PIN on logout
     setIsLoggedIn(false);
     setCurrentDriver('');
     setCustomDriverName('');
@@ -1066,7 +1193,9 @@ function App() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          driver: currentDriver,
+          // OLD: driver: currentDriver — sent the word "Other" for typed-in names.
+          // NEW: sends the name the driver typed.
+          driver: currentDriver === 'Other' ? customDriverName : currentDriver,
           truck: selectedTruck,
           date: today,
           checklist: preTripChecklist
@@ -1145,7 +1274,9 @@ function App() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          driver: currentDriver,
+          // OLD: driver: currentDriver — sent the word "Other" for typed-in names.
+          // NEW: sends the name the driver typed.
+          driver: currentDriver === 'Other' ? customDriverName : currentDriver,
           truck: selectedTruck,
           date: today,
           checklist: allGood
@@ -1306,9 +1437,22 @@ function App() {
 
   // Submit mileage data to Notion
   // Handle arriving on job site
+  // NEW (Dec 2026): Saves job-site times to Notion as soon as they're tapped.
+  // OLD: Held only on the phone until the shift closed (lost on reload, and
+  //      Real-Time Operations could never show "At Job Site").
+  const saveJobSiteTime = (fields) => {
+    if (!incompleteEntry?.id) return;
+    fetch('https://mileage-tracker-final.vercel.app/api/driver', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'job-site', pageId: incompleteEntry.id, ...fields })
+    }).catch(err => console.error('Could not save job site time:', err));
+  };
+
   const handleArrivedOnJobSite = () => {
     const arrivalTime = getCentralISOString();
     setJobSiteArrivalTime(arrivalTime);
+    saveJobSiteTime({ arrivalTime });
     setSubmitStatus({ 
       type: 'success', 
       message: `⏱️ Job site timer started at ${formatCentralTime(arrivalTime)}` 
@@ -1319,6 +1463,7 @@ function App() {
   const handleLeavingJobSite = () => {
     const departureTime = getCentralISOString();
     setJobSiteDepartureTime(departureTime);
+    saveJobSiteTime({ departureTime });
     
     // Calculate job site duration
     if (jobSiteArrivalTime) {
@@ -1337,8 +1482,43 @@ function App() {
 
   const submitMileageData = async (e) => {
     e.preventDefault();
+
+    // NEW: Ignore a second tap while the first submit is still sending.
+    if (mileageSubmitLock.current) return;
+
+    // NEW: Say so plainly when offline instead of failing with a generic error.
+    if (!navigator.onLine) {
+      setSubmitStatus({ type: 'error', message: OFFLINE_MESSAGE });
+      return;
+    }
+
+    // NEW: Don't submit while a mileage problem is showing.
+    // OLD: The warning box was shown, but Submit still went through.
+    // NEW: Errors must be fixed; warnings need "Numbers are Correct" first.
+    if (mileageAlert) {
+      setSubmitStatus({
+        type: 'error',
+        message: mileageAlert.type === 'error'
+          ? 'Fix the mileage above before submitting.'
+          : 'Tap "Numbers are Correct" or fix the mileage before submitting.'
+      });
+      return;
+    }
+
+    mileageSubmitLock.current = true;
     setIsLoading(true);
-    
+    try {
+      await submitMileageDataInner();
+    } finally {
+      // OLD: Some early exits forgot setIsLoading(false), freezing the screen on
+      //      "Submitting" until the app was reloaded (e.g. ending mileage too low).
+      // NEW: Always cleared here, whatever happens above.
+      mileageSubmitLock.current = false;
+      setIsLoading(false);
+    }
+  };
+
+  const submitMileageDataInner = async () => {
     const driverName = currentDriver === 'Other' ? customDriverName : currentDriver;
     
     // ALWAYS check for incomplete entry before starting a new shift
@@ -1352,31 +1532,19 @@ function App() {
         
         if (checkData.hasIncomplete) {
           // Found an incomplete entry - block new entry creation
-          setIncompleteEntry({
-            id: checkData.pageId,
-            date: checkData.date,
-            state: checkData.currentState,
-            mileageStart: checkData.startMileage
-          });
-          
-          // Pre-fill the form
-          setMileageData({
-            date: checkData.date,
-            state: checkData.currentState,
-            mileageStart: checkData.startMileage.toString(),
-            mileageEnd: ''
-          });
-          
-          setSubmitStatus({ 
-            type: 'error', 
-            message: `⚠️ You have an active shift from ${checkData.date}. Please complete it before starting a new one.` 
-          });
-          setIsLoading(false);
+          // OLD: copied fields by hand. NEW: applyOpenShift (also handles a different truck).
+          applyOpenShift(checkData);
+          if (!checkData.differentTruck) {
+            setSubmitStatus({ 
+              type: 'error', 
+              message: `⚠️ You have an active shift from ${checkData.date}. Please complete it before starting a new one.` 
+            });
+          }
           return; // Stop here - don't create new entry
         }
       } catch (error) {
         console.error('Error checking for incomplete entry:', error);
-        // Continue with new entry creation if check fails
+        // Continue — the server now also refuses a second open shift.
       }
     }
     
@@ -1384,16 +1552,26 @@ function App() {
     if (incompleteEntry) {
       const totalMiles = parseFloat(mileageData.mileageEnd) - parseFloat(mileageData.mileageStart);
       
-      if (totalMiles < 0) {
-        alert('Ending mileage must be greater than starting mileage');
+      if (isNaN(totalMiles) || totalMiles < 0) {
+        // OLD: alert(...) then `return` without clearing the loading screen (froze the app).
+        // NEW: shows the message on screen; loading is cleared by submitMileageData.
+        setSubmitStatus({ type: 'error', message: `Ending mileage must be at least the starting mileage (${mileageData.mileageStart}).` });
         return;
       }
       
       // Calculate total delivery time
-      const startTime = new Date(incompleteEntry.timestamp);
-      const endTime = new Date();
-      const totalDeliveryTimeMs = endTime - startTime;
-      const totalDeliveryHours = (totalDeliveryTimeMs / (1000 * 60 * 60)).toFixed(2);
+      // OLD: new Date(incompleteEntry.timestamp) — `timestamp` was never set, so this was
+      //      always NaN and Total Delivery Time was blank on every finished trip.
+      // NEW: Uses the shift's saved Start Time (Central-as-UTC, compared with the same
+      //      format), or Notion's created time (real UTC) if Start Time is missing.
+      let totalDeliveryHours = null;
+      if (incompleteEntry.startTime) {
+        const ms = new Date(getCentralISOString()) - new Date(incompleteEntry.startTime);
+        if (ms >= 0) totalDeliveryHours = (ms / (1000 * 60 * 60)).toFixed(2);
+      } else if (incompleteEntry.createdTime) {
+        const ms = new Date() - new Date(incompleteEntry.createdTime);
+        if (ms >= 0) totalDeliveryHours = (ms / (1000 * 60 * 60)).toFixed(2);
+      }
       
       // Calculate total job site time (if applicable)
       let totalJobSiteHours = 0;
@@ -1419,10 +1597,12 @@ function App() {
             endTime: getCentralISOString(),
             jobSiteArrivalTime: jobSiteArrivalTime,
             jobSiteDepartureTime: jobSiteDepartureTime,
-            totalDeliveryTime: parseFloat(totalDeliveryHours),
+            totalDeliveryTime: totalDeliveryHours !== null ? parseFloat(totalDeliveryHours) : null,
             totalJobSiteTime: parseFloat(totalJobSiteHours)
           }),
         });
+
+        const responseData = await response.json().catch(() => ({}));
 
         if (response.ok) {
           // Fetch all completed trips for this driver/truck/date to show full journey
@@ -1475,14 +1655,25 @@ function App() {
             mileageEnd: ''
           });
         } else {
-          throw new Error('Failed to submit data');
+          // OLD: generic "Failed to submit data". NEW: shows the server's reason
+          //      (e.g. mileage too high / lower than start).
+          setSubmitStatus({ type: 'error', message: `❌ ${responseData.error || 'Failed to submit data'}${responseData.details ? ` — ${responseData.details}` : ''}` });
         }
       } catch (error) {
         console.error('Error completing mileage:', error);
-        setSubmitStatus({ type: 'error', message: 'Failed to submit data. Please try again.' });
-        setIsLoading(false);
+        setSubmitStatus({ type: 'error', message: '❌ Network error — the shift was not closed. Please try again.' });
       }
     } else {
+      // NEW: Starting mileage far from where this truck last ended needs a confirm.
+      // WHY: A mistyped starting mileage throws off every mile on the shift.
+      const startNum = parseFloat(mileageData.mileageStart);
+      if (lastTruckMileage && !isNaN(startNum) && Math.abs(startNum - lastTruckMileage) > 1000) {
+        const ok = window.confirm(
+          `${selectedTruck} last ended at ${lastTruckMileage}. You entered ${startNum}, which is ${Math.abs(startNum - lastTruckMileage).toFixed(0)} miles different.\n\nIs that correct?`
+        );
+        if (!ok) return;
+      }
+
       // Starting a new entry
       const payload = {
         action: 'start-mileage',
@@ -1490,11 +1681,9 @@ function App() {
         truckNumber: selectedTruck,
         date: mileageData.date,
         currentState: mileageData.state,
-        startMileage: parseFloat(mileageData.mileageStart),
+        startMileage: startNum,
         startTime: getCentralISOString()
       };
-
-      console.log('Starting mileage with payload:', payload);
 
       try {
         const response = await fetch('https://mileage-tracker-final.vercel.app/api/driver', {
@@ -1506,19 +1695,19 @@ function App() {
         });
 
         const responseData = await response.json();
-        console.log('Start mileage response:', response.status, responseData);
 
         if (response.ok) {
           setSubmitStatus({ type: 'success', message: '✅ Shift started! Come back later to enter your ending mileage.' });
           setMileageAlert(null); // Clear any alerts
           setShowJobSiteButtons(true); // Enable job site timing buttons
-          // Reset form
-          setMileageData({
-            date: getCentralDateString(),
-            state: 'Nebraska',
-            mileageStart: '',
-            mileageEnd: ''
-          });
+          // OLD: The new shift wasn't loaded, so the job-site buttons (which need it)
+          //      never appeared until the app was reopened.
+          // NEW: Load it right away.
+          await checkForIncompleteEntry();
+        } else if (response.status === 409 && responseData.openShift) {
+          // NEW: Server says this driver already has an open shift — load that one.
+          applyOpenShift({ ...responseData.openShift, hasIncomplete: true, differentTruck: responseData.openShift.truck !== selectedTruck });
+          setSubmitStatus({ type: 'error', message: `⚠️ ${responseData.details}` });
         } else {
           const errorMsg = responseData.error || responseData.message || 'Failed to submit data';
           const errorDetails = responseData.details ? `\n${responseData.details}` : '';
@@ -1528,15 +1717,20 @@ function App() {
       } catch (error) {
         console.error('Error starting mileage:', error);
         setSubmitStatus({ type: 'error', message: '❌ Network error. Please check your connection and try again.' });
-        setIsLoading(false);
       }
     }
-    setIsLoading(false);
   };
 
   // Submit fuel data to Notion
   const submitFuelData = async (e) => {
     e.preventDefault();
+    // NEW: block double taps and say so plainly when offline.
+    if (fuelSubmitLock.current) return;
+    if (!navigator.onLine) {
+      setSubmitStatus({ type: 'error', message: OFFLINE_MESSAGE });
+      return;
+    }
+    fuelSubmitLock.current = true;
     setIsLoading(true);
 
     const driverName = currentDriver === 'Other' ? customDriverName : currentDriver;
@@ -1557,13 +1751,19 @@ function App() {
       // WHY: Notion's State column was blank on every fuel entry; needed for IFTA.
       state: fuelData.state,
       gallons: parseFloat(fuelData.gallons),
-      // Only include odometer on end-of-day fuel stops
-      odometer: fuelEndOfDay && fuelData.odometer ? parseFloat(fuelData.odometer) : null,
+      // OLD: odometer: fuelEndOfDay && fuelData.odometer ? ... : null
+      //      — only sent on end-of-day stops, which drivers couldn't reach, so the
+      //      odometer the driver typed on the regular fuel screen was thrown away.
+      // NEW: sent whenever the driver entered one.
+      odometer: fuelData.odometer ? parseFloat(fuelData.odometer) : null,
       // OLD: cost was not sent at all.
       // NEW: Sends Total Cost for Green Semi (the only truck whose form asks for cost).
       // WHY: Drivers typed it in but it was never saved to Notion.
       cost: isSemi && fuelData.cost !== '' ? parseFloat(fuelData.cost) : null,
-      location: isSemi ? (fuelData.location || 'N/A') : null
+      location: isSemi ? (fuelData.location || 'N/A') : null,
+      // OLD: the receipt photo was never sent. NEW: the shrunk photo is sent and the
+      //      server attaches it to the "Receipt Image" column in Notion.
+      receiptPhoto: isSemi && fuelData.fuelPhoto ? fuelData.fuelPhoto : null
     };
 
     try {
@@ -1573,7 +1773,15 @@ function App() {
         body: JSON.stringify(payload),
       });
 
+      const fuelResponse = await response.json().catch(() => ({}));
+
       if (response.ok) {
+        // NEW: Tell the driver if the photo didn't attach (the fuel entry still saved).
+        const photoNote = fuelResponse.receiptSaved === false
+          ? ' The receipt photo did not attach — keep the paper receipt.'
+          : '';
+        setSubmitStatus({ type: photoNote ? 'error' : 'success', message: `✅ Fuel saved.${photoNote}` });
+
         // Reset fuel form
         setFuelData({
           date: getCentralDateString(),
@@ -1589,7 +1797,11 @@ function App() {
           // END OF DAY: pre-fill ending mileage from odometer and route to Complete Shift
           // OLD: Always redirected to mileage form without pre-filling ending mileage
           // NEW: Carries the odometer reading forward so driver just confirms and submits
+          // OLD: setMileageData(...mileageEnd) — wiped out right away by the open-shift
+          //      lookup that runs when the mileage screen opens.
+          // NEW: Handed over through pendingEndMileageRef, which that lookup reads.
           if (fuelData.odometer) {
+            pendingEndMileageRef.current = fuelData.odometer.toString();
             setMileageData(prev => ({
               ...prev,
               mileageEnd: fuelData.odometer.toString()
@@ -1612,9 +1824,11 @@ function App() {
     } catch (error) {
       console.error('Error submitting fuel:', error);
       setSubmitStatus({ type: 'error', message: 'Failed to submit data. Please try again.' });
+    } finally {
+      // NEW: always release the double-tap lock and the loading screen.
+      fuelSubmitLock.current = false;
       setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   // -------------------------------------------------------
@@ -1644,21 +1858,40 @@ function App() {
     });
   };
 
-  const handleFuelPhotoUpload = (e) => {
+  // OLD: Read the full-size photo into memory (never sent anywhere).
+  // NEW: Shrinks it with compressImage so it can be uploaded with the fuel entry.
+  const handleFuelPhotoUpload = async (e) => {
     const file = e.target.files[0];
-    if (file) {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        setFuelData({...fuelData, fuelPhoto: reader.result});
-      };
-      reader.readAsDataURL(file);
+    if (!file) return;
+    try {
+      const smallPhoto = await compressImage(file);
+      setFuelData(prev => ({ ...prev, fuelPhoto: smallPhoto }));
+    } catch (err) {
+      console.error('Photo error:', err);
+      setSubmitStatus({ type: 'error', message: 'Could not read that photo. Try taking it again.' });
     }
   };
 
   // Submit daily report to Notion
   const submitDailyReport = async (e) => {
     e.preventDefault();
+    // NEW: block double taps (a second tap created a duplicate report) and offline submits.
+    if (reportSubmitLock.current) return;
+    if (!navigator.onLine) {
+      setSubmitStatus({ type: 'error', message: OFFLINE_MESSAGE });
+      return;
+    }
+    reportSubmitLock.current = true;
     setIsLoading(true);
+    try {
+      await submitDailyReportInner();
+    } finally {
+      reportSubmitLock.current = false;
+      setIsLoading(false);
+    }
+  };
+
+  const submitDailyReportInner = async () => {
     
     const submitterName = isBatchManager ? currentDriver : customDriverName;
     
@@ -1728,7 +1961,7 @@ function App() {
     console.log('Submitting daily report:', payload); // Debug log
 
     try {
-      const response = await fetch('https://mileage-tracker-final.vercel.app/api/daily-report', {
+      const response = await supFetch('https://mileage-tracker-final.vercel.app/api/daily-report', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1740,7 +1973,13 @@ function App() {
       console.log('Response:', response.status, responseData); // Debug log
 
       if (response.ok) {
-        setSubmitStatus({ type: 'success', message: '✅ Daily report submitted successfully!' });
+        // OLD: Always "submitted successfully", even when plant breakdown amounts failed.
+        // NEW: Names any materials that didn't save.
+        if (responseData.failedMaterials && responseData.failedMaterials.length > 0) {
+          setSubmitStatus({ type: 'error', message: `⚠️ ${responseData.message}` });
+        } else {
+          setSubmitStatus({ type: 'success', message: '✅ Daily report submitted successfully!' });
+        }
         
         // Reset form
         setDailyReportData({
@@ -1848,8 +2087,31 @@ function App() {
                 </optgroup>
               </select>
 
+              {/* NEW: Supervisor PIN box, shown only for batch managers. */}
+              {BATCH_MANAGERS.includes(currentDriver) && (
+                <div className="custom-driver-input">
+                  <label htmlFor="supervisor-pin">Supervisor PIN:</label>
+                  <input
+                    id="supervisor-pin"
+                    type="password"
+                    inputMode="numeric"
+                    autoComplete="current-password"
+                    value={pinInput}
+                    onChange={(e) => { setPinInput(e.target.value); setLoginError(''); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') handleLogin(); }}
+                    placeholder="Enter PIN"
+                    className="text-input"
+                  />
+                </div>
+              )}
+
               {currentDriver === 'Other' && (
                 <div className="custom-driver-input">
+                  {/* NEW: steer regular drivers away from "Other" — typed names that
+                      differ even slightly (e.g. "Mc" vs "Mwc") can't find their open shift. */}
+                  <p style={{ fontSize: '13px', color: '#718096', margin: '0 0 6px' }}>
+                    Type your name the same way every time. Regular drivers should be added in Manage Drivers.
+                  </p>
                   <label htmlFor="custom-driver">Enter Your Name:</label>
                   <input
                     id="custom-driver"
@@ -1860,6 +2122,10 @@ function App() {
                     className="text-input"
                   />
                 </div>
+              )}
+
+              {loginError && (
+                <div className="status-message error">{loginError}</div>
               )}
 
               <button onClick={handleLogin} className="btn btn-primary">
@@ -1981,7 +2247,10 @@ function App() {
           
           {!isOnline && (
             <div className="offline-banner">
-              📵 Offline - You can still use the app. Changes will sync when back online.
+              {/* OLD: "Offline - You can still use the app. Changes will sync when back online."
+                  — nothing ever synced, so offline entries were silently lost.
+                  NEW: says plainly that nothing saves until the signal is back. */}
+              📵 No signal — entries can't be saved until you're back online.
             </div>
           )}
         </div>
@@ -2011,7 +2280,9 @@ function App() {
               <h2>📊 Week at a Glance</h2>
               {weekData && (
                 <p className="week-date-range">
-                  {new Date(weekData.startDate).toLocaleDateString()} - {new Date(weekData.endDate).toLocaleDateString()}
+                  {/* OLD: new Date('YYYY-MM-DD') is midnight UTC, which is the previous evening
+                      in Central, so dates showed one day early. NEW: read as local noon. */}
+                  {new Date(weekData.startDate + 'T12:00:00').toLocaleDateString()} - {new Date(weekData.endDate + 'T12:00:00').toLocaleDateString()}
                 </p>
               )}
             </div>
@@ -2059,7 +2330,7 @@ function App() {
                   {Object.entries(driverData.days).map(([date, dayData]) => (
                     <div key={date} className="daily-row">
                       <div className="day-label">
-                        {new Date(date).toLocaleDateString('en-US', { weekday: 'short', month: 'numeric', day: 'numeric' })}
+                        {new Date(date + 'T12:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'numeric', day: 'numeric' })}
                       </div>
                       <div className="daily-value">
                         {dayData.miles > 0 ? `${dayData.miles.toFixed(1)} mi` : '---'}
@@ -2083,7 +2354,7 @@ function App() {
     const handleRefreshFleet = async () => {
       setLoadingFleetStatus(true);
       try {
-        const response = await fetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=fleet-status');
+        const response = await supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-data?view=fleet-status');
         const data = await response.json();
         if (data.success) {
           setFleetStatus(data);
@@ -2145,7 +2416,7 @@ function App() {
               <h2>📍 Real-Time Operations</h2>
               {fleetStatus && (
                 <p className="operations-date">
-                  {new Date(fleetStatus.date).toLocaleDateString('en-US', { 
+                  {new Date(fleetStatus.date + 'T12:00:00').toLocaleDateString('en-US', { 
                     weekday: 'long', 
                     month: 'short', 
                     day: 'numeric' 
@@ -2203,7 +2474,7 @@ function App() {
                         <div className="operations-details">
                           <div className="detail-row">
                             <span className="detail-label">⏱️ Out for:</span>
-                            <span className="detail-value">{truck.elapsedTime} (since {new Date(truck.startTime).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })})</span>
+                            <span className="detail-value">{truck.elapsedTime} (since {truck.startTimeLabel})</span>
                           </div>
                           <div className="detail-row">
                             <span className="detail-label">📍 Start:</span>
@@ -2239,11 +2510,11 @@ function App() {
                         <div className="operations-details">
                           <div className="detail-row">
                             <span className="detail-label">🏗️ On site:</span>
-                            <span className="detail-value">{truck.jobSiteTime} (arrived {new Date(truck.jobSiteArrival).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })})</span>
+                            <span className="detail-value">{truck.jobSiteTime} (arrived {truck.jobSiteArrivalLabel})</span>
                           </div>
                           <div className="detail-row">
                             <span className="detail-label">⏱️ Total trip:</span>
-                            <span className="detail-value">{truck.elapsedTime} (since {new Date(truck.startTime).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })})</span>
+                            <span className="detail-value">{truck.elapsedTime} (since {truck.startTimeLabel})</span>
                           </div>
                           <div className="detail-row">
                             <span className="detail-label">📍 Start:</span>
@@ -2345,7 +2616,7 @@ function App() {
                     )}
                   </button>
                   <p className="fleet-timestamp">
-                    Updates every time you refresh. Real-time auto-refresh coming soon.
+                    Updates every time you refresh. Shifts left open from earlier days are included.
                   </p>
                 </div>
               </>
@@ -2381,7 +2652,7 @@ function App() {
       }
 
       try {
-        const response = await fetch('https://mileage-tracker-final.vercel.app/api/supervisor-override', {
+        const response = await supFetch('https://mileage-tracker-final.vercel.app/api/supervisor-override', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2401,7 +2672,11 @@ function App() {
         const data = await response.json();
 
         if (data.success) {
-          alert(`✅ Entry updated! ${data.changesCount} change(s) logged.`);
+          // OLD: always said "logged" — even though no log row ever saved (wrong column name).
+          // NEW: says when the change log didn't save.
+          alert(data.logFailures
+            ? `⚠️ Entry updated, but ${data.logFailures} change-log row(s) did not save.`
+            : `✅ Entry updated! ${data.changesCount} change(s) logged.`);
           setShowOverrideModal(false);
           setEditingEntry(null);
           setOverrideData({ supervisorName: '', reason: '', changes: {} });
@@ -2409,11 +2684,11 @@ function App() {
           setTrackingMode('supervisor-menu');
           setTimeout(() => setTrackingMode('edit-entries'), 100);
         } else {
-          throw new Error(data.error || 'Failed to update');
+          throw new Error(data.message || data.error || 'Failed to update');
         }
       } catch (error) {
         console.error('Error saving override:', error);
-        alert('❌ Failed to save changes. Please try again.');
+        alert(`❌ Failed to save changes. ${error.message || 'Please try again.'}`);
       }
     };
 
@@ -2589,6 +2864,12 @@ function App() {
                       </div>
                       <div className="form-group">
                         <label>Mileage End:</label>
+                        {/* NEW: entering an ending mileage now also closes an open shift. */}
+                        {editingEntry.status && editingEntry.status !== 'Done' && (
+                          <small style={{ color: '#718096', display: 'block', marginBottom: '4px' }}>
+                            This shift is still open. Saving an ending mileage will close it.
+                          </small>
+                        )}
                         <input
                           type="number"
                           step="0.1"
@@ -2963,7 +3244,7 @@ function App() {
         d.id === driver.id ? { ...d, [field]: newValue } : d
       ));
       try {
-        const response = await fetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
+        const response = await supFetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2995,7 +3276,7 @@ function App() {
         return;
       }
       try {
-        const response = await fetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
+        const response = await supFetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3023,7 +3304,7 @@ function App() {
       // Optimistic update
       setDriverList(prev => prev.filter(d => d.id !== driver.id));
       try {
-        const response = await fetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
+        const response = await supFetch('https://mileage-tracker-final.vercel.app/api/manage-drivers', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ action: 'remove-driver', driverId: driver.id })
@@ -3696,7 +3977,10 @@ function App() {
           {incompleteEntry && (
             <div className="incomplete-entry-notice">
               📍 <strong>Active Shift Found</strong>
-              <p>Started: {new Date(incompleteEntry.createdTime).toLocaleString()}</p>
+              {/* OLD: new Date(incompleteEntry.createdTime) — createdTime was never set,
+                  so this showed "Invalid Date". NEW: shift date + saved start clock time. */}
+              <p>Started: {incompleteEntry.date}{incompleteEntry.startTime ? ` at ${new Date(incompleteEntry.startTime).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })}` : ''}</p>
+              {incompleteEntry.truck && <p>Truck: {incompleteEntry.truck}</p>}
               <p>Starting Mileage: {incompleteEntry.mileageStart}</p>
               <p>State: {incompleteEntry.state}</p>
             </div>
@@ -3741,7 +4025,10 @@ function App() {
           )}
           
           {/* Job Site Timing Buttons */}
-          {incompleteEntry && showJobSiteButtons && (
+          {/* OLD: incompleteEntry && showJobSiteButtons — showJobSiteButtons was only true
+              right after starting a shift, so drivers who reopened the app never saw these.
+              NEW: shown whenever a shift is open. */}
+          {incompleteEntry && (
             <div style={{ marginBottom: '20px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
               {!jobSiteArrivalTime && (
                 <button
@@ -3995,7 +4282,8 @@ function App() {
               </div>
             )}
 
-            <button type="submit" className="btn btn-primary btn-submit">
+            {/* NEW: disabled while a mileage error is showing (see validateMileage). */}
+            <button type="submit" className="btn btn-primary btn-submit" disabled={isLoading || (mileageAlert && mileageAlert.type === 'error')}>
               {incompleteEntry ? 'Complete Shift' : 'Start Shift'}
             </button>
 
@@ -4026,6 +4314,24 @@ function App() {
     // OLD: No question asked — always showed full form with odometer
     // NEW: Asks once, then shows the right form for the situation
     // -------------------------------------------------------
+    // NEW: While the app checks for an open shift, show a short wait screen.
+    // OLD: The full form flashed first, and a quick driver could submit before the
+    //      "Last fuel stop of the day?" question had a chance to appear.
+    if (fuelEndOfDay === null && checkingIncomplete && !incompleteEntry) {
+      return (
+        <div className="App">
+          <div className={`container ${animationClass}`}>
+            <div className="header">
+              <button onClick={handleBack} className="btn btn-back">← Back</button>
+              <h1>Track Fuel</h1>
+              <p className="user-info">Driver: {displayName} | Truck: {selectedTruck}</p>
+            </div>
+            <div className="info-message">Checking for your open shift...</div>
+          </div>
+        </div>
+      );
+    }
+
     if (fuelEndOfDay === null && incompleteEntry) {
       return (
         <div className="App">
@@ -4200,7 +4506,7 @@ function App() {
                 </>
               )}
 
-              <button type="submit" className="btn btn-primary btn-submit">
+              <button type="submit" className="btn btn-primary btn-submit" disabled={isLoading}>
                 Log Fuel Stop
               </button>
 
@@ -4294,10 +4600,17 @@ function App() {
                 required
                 className="text-input"
               />
-              {(incompleteEntry?.mileageStart || lastTruckMileage) &&
-               fuelData.odometer === (incompleteEntry?.mileageStart || lastTruckMileage).toString() && (
+              {/* OLD: "Pre-filled from your shift" note when the box held the shift's
+                  START mileage. NEW: with an open shift the box is empty and we show the
+                  start mileage as a reference; with no shift, note the pre-fill. */}
+              {incompleteEntry && (
+                <small style={{ color: '#718096', marginTop: '4px', display: 'block' }}>
+                  Your shift started at {incompleteEntry.mileageStart} — enter what the odometer shows now.
+                </small>
+              )}
+              {!incompleteEntry && lastTruckMileage && fuelData.odometer === lastTruckMileage.toString() && (
                 <small style={{ color: '#38a169', fontWeight: '600', marginTop: '4px', display: 'block' }}>
-                  ✅ Pre-filled from your shift — verify and adjust if needed
+                  ✅ Pre-filled from this truck's last shift — verify and adjust if needed
                 </small>
               )}
             </div>
@@ -4364,7 +4677,7 @@ function App() {
               </>
             )}
 
-            <button type="submit" className="btn btn-primary btn-submit">
+            <button type="submit" className="btn btn-primary btn-submit" disabled={isLoading}>
               {fuelEndOfDay === true ? 'Submit & Close Shift →' : 'Submit Fuel Data'}
             </button>
 

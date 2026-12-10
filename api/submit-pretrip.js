@@ -1,3 +1,6 @@
+// NEW (Dec 2026): name cleanup shared with the driver endpoint.
+const { normalizeName } = require('../lib/notion-helpers');
+
 module.exports = async (req, res) => {
   // CORS headers
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -14,7 +17,10 @@ module.exports = async (req, res) => {
   }
 
   try {
-    const { driver, truck, date, checklist } = req.body;
+    const { truck, date, checklist } = req.body;
+    // OLD: driver used as sent — the app sent the word "Other" for typed-in names.
+    // NEW: The app now sends the typed name; we clean it up the same way shifts do.
+    const driver = normalizeName(req.body.driver);
 
     if (!driver || !truck || !date || !checklist) {
       return res.status(400).json({ 
@@ -136,8 +142,8 @@ module.exports = async (req, res) => {
     console.error('Server error:', error);
     return res.status(500).json({ 
       success: false, 
-      error: error.message,
-      stack: error.stack
+      // OLD: also returned error.stack. NEW: removed — it exposed server internals.
+      error: error.message
     });
   }
 };

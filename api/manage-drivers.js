@@ -4,12 +4,12 @@
 // Batch managers use this from within the app so driver lists
 // stay in sync across all devices without code changes.
 
+// NEW (Dec 2026): shared CORS + supervisor PIN check.
+const { setCors, supervisorAuthorized, rejectUnauthorized } = require('../lib/notion-helpers');
+
 module.exports = async (req, res) => {
-  // CORS headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,POST');
-  res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version');
+  // OLD: CORS set inline. NEW: shared setCors (also allows the x-supervisor-pin header).
+  setCors(res, 'GET,OPTIONS,POST');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -72,6 +72,12 @@ module.exports = async (req, res) => {
   // POST — add / update / remove a driver
   // -------------------------------------------------------
   if (req.method === 'POST') {
+    // NEW: Adding/removing/editing drivers needs the supervisor PIN.
+    // OLD: Anyone with the link could change the driver list.
+    // (GET stays open — the login screen needs the driver list before anyone logs in.)
+    if (!supervisorAuthorized(req)) {
+      return rejectUnauthorized(res);
+    }
     const { action, driverId, name, active, inBatchReport, role, order } = req.body;
 
     // ADD DRIVER — creates a new page in the Driver Management database
