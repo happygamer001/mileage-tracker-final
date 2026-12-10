@@ -248,7 +248,12 @@ async function handleSubmitFuel(req, res, apiKey, databaseId) {
     return res.status(405).json({ error: 'Method not allowed' });
   }
 
-  const { driverName, truckNumber, gallons, date, location, odometer } = req.body;
+  // OLD: const { driverName, truckNumber, gallons, date, location, odometer } = req.body;
+  // NEW: Also reads `state` and `cost` from the request.
+  // WHY: The app showed drivers State and Total Cost fields, but this endpoint never read
+  //      them, so they were silently thrown away and the Notion State / Total Cost columns
+  //      stayed blank. State is required for IFTA quarterly fuel-by-state reporting.
+  const { driverName, truckNumber, gallons, date, location, odometer, state, cost } = req.body;
 
   if (!driverName || !truckNumber || !gallons || !date) {
     return res.status(400).json({ error: 'Missing required fields' });
@@ -263,6 +268,25 @@ async function handleSubmitFuel(req, res, apiKey, databaseId) {
 
   if (location) {
     properties['Location'] = { rich_text: [{ text: { content: location } }] };
+  }
+
+  // OLD: State was never written to the Notion Fuel Tracking database.
+  // NEW: Writes the driver's selected state to the 'State' select column.
+  // WHY: Fuel-by-state is required for IFTA; blank State rows forced manual cleanup.
+  //      Only 'Nebraska' / 'Kansas' are accepted so a bad value can't create a stray
+  //      select option in Notion (and must match the STATES list in App.js).
+  const ALLOWED_STATES = ['Nebraska', 'Kansas'];
+  if (state && ALLOWED_STATES.includes(state)) {
+    properties['State'] = { select: { name: state } };
+  }
+
+  // OLD: Total Cost was never written to the Notion Fuel Tracking database.
+  // NEW: Writes the cost the driver typed to the 'Total Cost' number column.
+  // WHY: Green Semi drivers enter cost for outside fuel purchases; the Price Per Gallon
+  //      formula in Notion depends on it and was always empty.
+  const parsedCost = parseFloat(cost);
+  if (cost !== null && cost !== undefined && cost !== '' && !isNaN(parsedCost)) {
+    properties['Total Cost'] = { number: parsedCost };
   }
 
   // NEW: Write odometer reading to Notion fuel database

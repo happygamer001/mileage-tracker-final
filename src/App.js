@@ -524,6 +524,16 @@ function App() {
           odometer: odometerValue.toString()
         }));
       }
+      // OLD: Fuel State always defaulted to 'Nebraska'.
+      // NEW: Defaults to the state of the driver's active shift when one exists.
+      // WHY: Drivers fueling in Kansas mid-shift would otherwise submit 'Nebraska'
+      //      unless they noticed and changed it. They can still change it on screen.
+      if (incompleteEntry?.state) {
+        setFuelData(prev => ({
+          ...prev,
+          state: incompleteEntry.state
+        }));
+      }
     }
   }, [trackingMode, incompleteEntry, lastTruckMileage]);
 
@@ -1530,16 +1540,29 @@ function App() {
     setIsLoading(true);
 
     const driverName = currentDriver === 'Other' ? customDriverName : currentDriver;
-    const isSemi = selectedTruck === 'Semi';
-    
+    // OLD: const isSemi = selectedTruck === 'Semi';
+    // NEW: const isSemi = selectedTruck === 'Green Semi';
+    // WHY: The truck is named 'Green Semi' in TRUCKS (and in the fuel form's own isSemi
+    //      check). 'Semi' never matched, so cost and location were always dropped on
+    //      submit even though the form showed those fields to Green Semi drivers.
+    const isSemi = selectedTruck === 'Green Semi';
+
     const payload = {
       action: 'submit-fuel',
       driverName: driverName,
       truckNumber: selectedTruck,
       date: fuelData.date,
+      // OLD: state was not sent at all.
+      // NEW: Sends the state the driver selected on the fuel screen.
+      // WHY: Notion's State column was blank on every fuel entry; needed for IFTA.
+      state: fuelData.state,
       gallons: parseFloat(fuelData.gallons),
       // Only include odometer on end-of-day fuel stops
       odometer: fuelEndOfDay && fuelData.odometer ? parseFloat(fuelData.odometer) : null,
+      // OLD: cost was not sent at all.
+      // NEW: Sends Total Cost for Green Semi (the only truck whose form asks for cost).
+      // WHY: Drivers typed it in but it was never saved to Notion.
+      cost: isSemi && fuelData.cost !== '' ? parseFloat(fuelData.cost) : null,
       location: isSemi ? (fuelData.location || 'N/A') : null
     };
 
@@ -4093,6 +4116,26 @@ function App() {
                   required
                   className="text-input"
                 />
+              </div>
+
+              {/* OLD: Mid-shift fuel screen had no State field (only Date, Gallons, and
+                  Green Semi cost/location).
+                  NEW: State dropdown, pre-filled with the active shift's state.
+                  WHY: Mid-shift fuel entries were saved with no state, breaking the
+                  fuel-by-state totals needed for IFTA quarterly reports. */}
+              <div className="form-group">
+                <label htmlFor="fuel-state-midshift">State:</label>
+                <select
+                  id="fuel-state-midshift"
+                  value={fuelData.state}
+                  onChange={(e) => setFuelData({...fuelData, state: e.target.value})}
+                  required
+                  className="select-input"
+                >
+                  {STATES.map(state => (
+                    <option key={state} value={state}>{state}</option>
+                  ))}
+                </select>
               </div>
 
               <div className="form-group">
