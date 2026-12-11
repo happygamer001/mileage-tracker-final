@@ -1,12 +1,18 @@
 // Daily Job Report API Endpoint
 // Handles batch manager daily report submissions
 
+// NEW (Dec 2026): shared helpers incl. the supervisor PIN check.
+const { setCors, supervisorAuthorized, rejectUnauthorized } = require('../lib/notion-helpers');
+
+// OLD: Only drivers 1-5 were saved (hard-coded `index < 5`); the roster has 8.
+// NEW: Notion now has Driver 1-10 columns (added Dec 2026), so up to 10 are saved.
+//      If more than 10 are ever marked, the extras are added to "Issues Presented"
+//      so nobody is silently dropped.
+const MAX_REPORT_DRIVERS = 10;
+
 module.exports = async (req, res) => {
-  // CORS headers
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,POST');
-  res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version');
+  // OLD: CORS set inline. NEW: shared setCors (also allows the x-supervisor-pin header).
+  setCors(res, 'GET,OPTIONS,POST');
 
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
@@ -14,6 +20,11 @@ module.exports = async (req, res) => {
 
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method not allowed' });
+  }
+
+  // NEW: Batch reports can only be submitted with the supervisor PIN.
+  if (!supervisorAuthorized(req)) {
+    return rejectUnauthorized(res);
   }
 
   try {
@@ -87,9 +98,18 @@ module.exports = async (req, res) => {
       if (!isNaN(fuel)) properties['End of Day Fuel Reading'] = { number: fuel };
     }
 
-    if (issues) {
+    // NEW: Drivers beyond MAX_REPORT_DRIVERS are listed in Issues so they aren't lost.
+    let issuesText = issues || '';
+    if (Array.isArray(drivers) && drivers.length > MAX_REPORT_DRIVERS) {
+      const extra = drivers.slice(MAX_REPORT_DRIVERS)
+        .map(d => `${d.name}: ${d.status}${d.status !== 'Absent' ? ` (${d.hours} hrs)` : ''}`)
+        .join('; ');
+      issuesText = `${issuesText ? issuesText + '\n' : ''}Additional drivers: ${extra}`;
+    }
+
+    if (issuesText) {
       properties['Issues Presented'] = {
-        rich_text: [{ text: { content: issues } }]
+        rich_text: [{ text: { content: issuesText.slice(0, 2000) } }]
       };
     }
 
@@ -101,7 +121,7 @@ module.exports = async (req, res) => {
 
     if (drivers && Array.isArray(drivers)) {
       drivers.forEach((driver, index) => {
-        if (index < 5 && driver.name) {
+        if (index < MAX_REPORT_DRIVERS && driver.name) { // OLD: index < 5
           const driverNum = index + 1;
 
           // Driver name
@@ -172,6 +192,9 @@ module.exports = async (req, res) => {
     // OLD: Did not exist.
     // -------------------------------------------------------
     const plantBreakdownDbId = process.env.NOTION_PLANT_BREAKDOWN_DB_ID;
+    // NEW: Names of materials that failed to save, returned to the app.
+    // OLD: Failures were only logged on the server and the app said "success".
+    const failedMaterials = [];
 
     if (plantBreakdown && Array.isArray(plantMaterials) && plantMaterials.length > 0 && plantBreakdownDbId) {
       const materialWrites = plantMaterials.map(async (mat) => {
@@ -215,7 +238,8 @@ module.exports = async (req, res) => {
         if (!matResponse.ok) {
           const matError = await matResponse.json();
           console.error(`Failed to write plant material "${mat.name}":`, JSON.stringify(matError, null, 2));
-          // Non-fatal: log error but don't fail the whole request
+          // Non-fatal for the daily report itself, but now reported back to the app.
+          failedMaterials.push(mat.name || 'Unknown');
         } else {
           console.log(`Plant material "${mat.name}" recorded (amount: ${mat.amount})`);
         }
@@ -224,14 +248,19 @@ module.exports = async (req, res) => {
       // Run all material writes in parallel; failures are logged but do not
       // block the main daily report success response.
       await Promise.allSettled(materialWrites);
-    } else if (plantBreakdown && !plantBreakdownDbId) {
+    } else if (plantBreakdown && Array.isArray(plantMaterials) && plantMaterials.length > 0 && !plantBreakdownDbId) {
       console.warn('plantBreakdown was true but NOTION_PLANT_BREAKDOWN_DB_ID is not set — skipping material rows');
+      // NEW: Report it. OLD: silently skipped, so the tracker stayed empty with no warning.
+      failedMaterials.push(...plantMaterials.map(m => m.name || 'Unknown'));
     }
 
     return res.status(200).json({
       success: true,
-      message: 'Daily report submitted successfully',
-      pageId: data.id
+      message: failedMaterials.length === 0
+        ? 'Daily report submitted successfully'
+        : `Daily report saved, but these plant breakdown amounts did not save: ${failedMaterials.join(', ')}`,
+      pageId: data.id,
+      failedMaterials
     });
 
   } catch (error) {
